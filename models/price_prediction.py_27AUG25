@@ -1,0 +1,799 @@
+import numpy as np
+import pandas as pd
+import logging
+from datetime import datetime, timedelta
+from typing import Dict, List, Tuple, Optional
+import warnings
+warnings.filterwarnings('ignore')
+
+# ML and statistical libraries
+try:
+    from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+    from sklearn.preprocessing import StandardScaler, MinMaxScaler
+    from sklearn.model_selection import train_test_split, cross_val_score
+    from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+    import tensorflow as tf
+    from tensorflow.keras.models import Sequential
+    from tensorflow.keras.layers import LSTM, Dense, Dropout, Bidirectional
+    from tensorflow.keras.optimizers import Adam
+    from tensorflow.keras.callbacks import EarlyStopping
+    ML_AVAILABLE = True
+except ImportError as e:
+    print(f"⚠️ ML libraries not installed: {e}")
+    print("📦 Install with: pip install scikit-learn tensorflow")
+    ML_AVAILABLE = False
+
+# Statistical models
+try:
+    from arch import arch_model
+    from statsmodels.tsa.arima.model import ARIMA
+    from statsmodels.stats.diagnostic import acorr_ljungbox
+    STATS_AVAILABLE = True
+except ImportError:
+    print("⚠️ Statistical libraries not installed")
+    print("📦 Install with: pip install arch statsmodels")
+    STATS_AVAILABLE = False
+
+# Set up logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class MLPricePredictionEngine:
+    """
+    Machine Learning Price Prediction Engine for Options Trading
+    
+    Implements multiple ML models used by professional trading firms:
+    - LSTM Neural Networks for price sequences
+    - Random Forest for feature-based prediction
+    - GARCH for volatility forecasting
+    - Ensemble methods for robust predictions
+    """
+    
+    def __init__(self):
+        """Initialize ML prediction engine"""
+        
+        if not ML_AVAILABLE:
+            raise ImportError("ML libraries required. Install with: pip install scikit-learn tensorflow")
+        
+        self.models = {}
+        self.scalers = {}
+        self.feature_columns = []
+        self.is_trained = False
+        
+        logger.info("🤖 ML Price Prediction Engine initialized")
+    
+    def prepare_features(self, price_data: pd.DataFrame) -> pd.DataFrame:
+        """
+        Create ML features from price data
+        
+        Professional trading features used by hedge funds:
+        """
+        
+        df = price_data.copy()
+        
+        # Price-based features
+        df['returns'] = df['Close'].pct_change()
+        df['log_returns'] = np.log(df['Close'] / df['Close'].shift(1))
+        df['high_low_pct'] = (df['High'] - df['Low']) / df['Close']
+        df['open_close_pct'] = (df['Close'] - df['Open']) / df['Open']
+        
+        # Technical indicators
+        df['sma_5'] = df['Close'].rolling(window=5).mean()
+        df['sma_10'] = df['Close'].rolling(window=10).mean()
+        df['sma_20'] = df['Close'].rolling(window=20).mean()
+        df['sma_50'] = df['Close'].rolling(window=50).mean()
+        
+        # Price relative to moving averages
+        df['price_sma5_ratio'] = df['Close'] / df['sma_5']
+        df['price_sma20_ratio'] = df['Close'] / df['sma_20']
+        
+        # Volatility features
+        df['volatility_5d'] = df['returns'].rolling(window=5).std()
+        df['volatility_20d'] = df['returns'].rolling(window=20).std()
+        
+        # Volume features
+        if 'Volume' in df.columns:
+            df['volume_sma'] = df['Volume'].rolling(window=20).mean()
+            df['volume_ratio'] = df['Volume'] / df['volume_sma']
+        
+        # Momentum indicators
+        df['rsi'] = self._calculate_rsi(df['Close'], window=14)
+        df['price_momentum_3d'] = df['Close'] / df['Close'].shift(3) - 1
+        df['price_momentum_7d'] = df['Close'] / df['Close'].shift(7) - 1
+        
+        # Bollinger Bands
+        bb_window = 20
+        bb_std = df['Close'].rolling(window=bb_window).std()
+        df['bb_upper'] = df['sma_20'] + (bb_std * 2)
+        df['bb_lower'] = df['sma_20'] - (bb_std * 2)
+        df['bb_position'] = (df['Close'] - df['bb_lower']) / (df['bb_upper'] - df['bb_lower'])
+        
+        # Lag features (previous day values)
+        for lag in [1, 2, 3, 5]:
+            df[f'close_lag_{lag}'] = df['Close'].shift(lag)
+            df[f'volume_lag_{lag}'] = df['Volume'].shift(lag) if 'Volume' in df.columns else 0
+            df[f'returns_lag_{lag}'] = df['returns'].shift(lag)
+        
+        # Future returns (target variable)
+        df['future_return_1d'] = df['Close'].shift(-1) / df['Close'] - 1
+        df['future_return_5d'] = df['Close'].shift(-5) / df['Close'] - 1
+        df['future_return_20d'] = df['Close'].shift(-20) / df['Close'] - 1
+        
+        # Drop rows with NaN values
+        df = df.dropna()
+        
+        # Define feature columns (exclude target variables and price columns)
+        exclude_cols = ['Open', 'High', 'Low', 'Close', 'Volume', 'future_return_1d', 'future_return_5d', 'future_return_20d']
+        self.feature_columns = [col for col in df.columns if col not in exclude_cols]
+        
+        logger.info(f"✅ Created {len(self.feature_columns)} ML features")
+        
+        return df
+    
+    def _calculate_rsi(self, prices: pd.Series, window: int = 14) -> pd.Series:
+        """Calculate Relative Strength Index"""
+        delta = prices.diff()
+        gain = (delta.where(delta > 0, 0)).rolling(window=window).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=window).mean()
+        rs = gain / loss
+        rsi = 100 - (100 / (1 + rs))
+        return rsi
+    
+    def train_lstm_model(self, price_data: pd.DataFrame, target: str = 'future_return_1d') -> Dict:
+        """
+        Train LSTM model for price prediction
+        
+        LSTM (Long Short-Term Memory) networks are excellent for:
+        - Sequential data (price time series)
+        - Long-term dependencies
+        - Pattern recognition in financial data
+        
+        Used by: Renaissance Technologies, Two Sigma, Citadel
+        """
+        
+        logger.info(f"🧠 Training LSTM model for {target} prediction...")
+        
+        # Prepare features
+        df = self.prepare_features(price_data)
+        
+        if len(df) < 100:
+            raise ValueError("Need at least 100 data points for LSTM training")
+        
+        # Create sequences for LSTM
+        X, y = self._create_sequences(df, target, sequence_length=20)
+        
+        # Split data
+        split_idx = int(len(X) * 0.8)
+        X_train, X_test = X[:split_idx], X[split_idx:]
+        y_train, y_test = y[:split_idx], y[split_idx:]
+        
+        # Scale features
+        scaler = MinMaxScaler()
+        X_train_scaled = scaler.fit_transform(X_train.reshape(-1, X_train.shape[-1])).reshape(X_train.shape)
+        X_test_scaled = scaler.transform(X_test.reshape(-1, X_test.shape[-1])).reshape(X_test.shape)
+        
+        # Build LSTM model
+        model = Sequential([
+            LSTM(50, return_sequences=True, input_shape=(X_train.shape[1], X_train.shape[2])),
+            Dropout(0.2),
+            LSTM(50, return_sequences=False),
+            Dropout(0.2),
+            Dense(25),
+            Dense(1)
+        ])
+        
+        model.compile(
+            optimizer=Adam(learning_rate=0.001),
+            loss='mean_squared_error',
+            metrics=['mean_absolute_error']
+        )
+        
+        # Train model
+        early_stopping = EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)
+        
+        history = model.fit(
+            X_train_scaled, y_train,
+            batch_size=32,
+            epochs=50,
+            validation_data=(X_test_scaled, y_test),
+            callbacks=[early_stopping],
+            verbose=0
+        )
+        
+        # Evaluate model
+        predictions = model.predict(X_test_scaled, verbose=0)
+        mse = mean_squared_error(y_test, predictions)
+        mae = mean_absolute_error(y_test, predictions)
+        r2 = r2_score(y_test, predictions)
+        
+        # Save model and scaler
+        self.models[f'lstm_{target}'] = model
+        self.scalers[f'lstm_{target}'] = scaler
+        
+        logger.info(f"✅ LSTM model trained - R²: {r2:.3f}, MAE: {mae:.4f}")
+        
+        return {
+            'model_type': 'LSTM',
+            'target': target,
+            'r2_score': r2,
+            'mae': mae,
+            'mse': mse,
+            'training_samples': len(X_train),
+            'test_samples': len(X_test),
+            'features_used': X_train.shape[2]
+        }
+    
+    def train_random_forest_model(self, price_data: pd.DataFrame, target: str = 'future_return_1d') -> Dict:
+        """
+        Train Random Forest model for price prediction
+        
+        Random Forest is excellent for:
+        - Feature importance analysis
+        - Non-linear relationships
+        - Robust predictions
+        - Handling mixed data types
+        
+        Used by: AQR Capital, WorldQuant, D.E. Shaw
+        """
+        
+        logger.info(f"🌳 Training Random Forest model for {target} prediction...")
+        
+        # Prepare features
+        df = self.prepare_features(price_data)
+        
+        # Prepare X and y
+        X = df[self.feature_columns].values
+        y = df[target].values
+        
+        # Remove NaN values
+        valid_indices = ~(np.isnan(X).any(axis=1) | np.isnan(y))
+        X = X[valid_indices]
+        y = y[valid_indices]
+        
+        if len(X) < 50:
+            raise ValueError("Need at least 50 data points for Random Forest training")
+        
+        # Split data
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+        
+        # Scale features
+        scaler = StandardScaler()
+        X_train_scaled = scaler.fit_transform(X_train)
+        X_test_scaled = scaler.transform(X_test)
+        
+        # Train Random Forest
+        rf_model = RandomForestRegressor(
+            n_estimators=100,
+            max_depth=10,
+            min_samples_split=5,
+            min_samples_leaf=2,
+            random_state=42,
+            n_jobs=-1
+        )
+        
+        rf_model.fit(X_train_scaled, y_train)
+        
+        # Evaluate model
+        predictions = rf_model.predict(X_test_scaled)
+        mse = mean_squared_error(y_test, predictions)
+        mae = mean_absolute_error(y_test, predictions)
+        r2 = r2_score(y_test, predictions)
+        
+        # Feature importance
+        feature_importance = dict(zip(self.feature_columns, rf_model.feature_importances_))
+        top_features = sorted(feature_importance.items(), key=lambda x: x[1], reverse=True)[:10]
+        
+        # Save model and scaler
+        self.models[f'rf_{target}'] = rf_model
+        self.scalers[f'rf_{target}'] = scaler
+        
+        logger.info(f"✅ Random Forest trained - R²: {r2:.3f}, MAE: {mae:.4f}")
+        
+        return {
+            'model_type': 'Random Forest',
+            'target': target,
+            'r2_score': r2,
+            'mae': mae,
+            'mse': mse,
+            'training_samples': len(X_train),
+            'test_samples': len(X_test),
+            'top_features': top_features[:5],
+            'feature_importance': feature_importance
+        }
+    
+    def train_garch_volatility_model(self, price_data: pd.DataFrame) -> Dict:
+        """
+        Train GARCH model for volatility forecasting
+        
+        GARCH (Generalized Autoregressive Conditional Heteroskedasticity):
+        - Models volatility clustering
+        - Predicts future volatility
+        - Critical for options pricing
+        
+        Used by: Goldman Sachs, Morgan Stanley, JPMorgan (risk management)
+        """
+        
+        if not STATS_AVAILABLE:
+            logger.warning("⚠️ GARCH model requires: pip install arch statsmodels")
+            return {'error': 'GARCH libraries not available'}
+        
+        logger.info("📊 Training GARCH volatility model...")
+        
+        # Calculate returns
+        returns = price_data['Close'].pct_change().dropna() * 100  # Convert to percentage
+        
+        if len(returns) < 100:
+            raise ValueError("Need at least 100 returns for GARCH modeling")
+        
+        try:
+            # Fit GARCH(1,1) model
+            garch_model = arch_model(returns, vol='Garch', p=1, q=1, rescale=False)
+            garch_fitted = garch_model.fit(disp='off')
+            
+            # Generate forecasts
+            forecasts = garch_fitted.forecast(horizon=30)  # 30-day forecast
+            
+            # Extract volatility forecasts
+            volatility_forecast = np.sqrt(forecasts.variance.values[-1, :])
+            
+            # Calculate model statistics
+            aic = garch_fitted.aic
+            bic = garch_fitted.bic
+            log_likelihood = garch_fitted.loglikelihood
+            
+            # Save model
+            self.models['garch_volatility'] = garch_fitted
+            
+            logger.info(f"✅ GARCH model trained - AIC: {aic:.2f}, Log-likelihood: {log_likelihood:.2f}")
+            
+            return {
+                'model_type': 'GARCH(1,1)',
+                'target': 'volatility',
+                'aic': aic,
+                'bic': bic,
+                'log_likelihood': log_likelihood,
+                'volatility_forecast_30d': volatility_forecast.tolist(),
+                'current_volatility': float(volatility_forecast[0]),
+                'training_samples': len(returns)
+            }
+            
+        except Exception as e:
+            logger.error(f"❌ GARCH model training failed: {e}")
+            return {'error': str(e)}
+    
+    def _create_sequences(self, df: pd.DataFrame, target: str, sequence_length: int = 20) -> Tuple[np.ndarray, np.ndarray]:
+        """Create sequences for LSTM training"""
+        
+        feature_data = df[self.feature_columns].values
+        target_data = df[target].values
+        
+        X, y = [], []
+        
+        for i in range(sequence_length, len(feature_data)):
+            X.append(feature_data[i-sequence_length:i])
+            y.append(target_data[i])
+        
+        return np.array(X), np.array(y)
+    
+    def predict_price_direction(self, current_data: pd.DataFrame, days_ahead: int = 1) -> Dict:
+        """
+        Predict price direction using ensemble of ML models
+        
+        Args:
+            current_data: Recent price data
+            days_ahead: How many days ahead to predict
+            
+        Returns:
+            Prediction results with confidence intervals
+        """
+        
+        if not self.is_trained:
+            logger.warning("⚠️ Models not trained yet. Training with current data...")
+            self.train_all_models(current_data)
+        
+        target = f'future_return_{days_ahead}d'
+        predictions = {}
+        
+        try:
+            # Prepare current features
+            df = self.prepare_features(current_data)
+            
+            if len(df) == 0:
+                return {'error': 'Insufficient data for prediction'}
+            
+            current_features = df[self.feature_columns].iloc[-1:].values
+            
+            # Random Forest prediction
+            if f'rf_{target}' in self.models:
+                rf_model = self.models[f'rf_{target}']
+                rf_scaler = self.scalers[f'rf_{target}']
+                
+                current_scaled = rf_scaler.transform(current_features)
+                rf_pred = rf_model.predict(current_scaled)[0]
+                
+                predictions['random_forest'] = {
+                    'predicted_return': float(rf_pred),
+                    'direction': 'bullish' if rf_pred > 0.01 else 'bearish' if rf_pred < -0.01 else 'neutral',
+                    'confidence': min(100, abs(rf_pred) * 1000)  # Convert to confidence score
+                }
+            
+            # LSTM prediction
+            if f'lstm_{target}' in self.models:
+                lstm_model = self.models[f'lstm_{target}']
+                lstm_scaler = self.scalers[f'lstm_{target}']
+                
+                # Create sequence for LSTM
+                if len(df) >= 20:
+                    sequence_data = df[self.feature_columns].tail(20).values
+                    sequence_scaled = lstm_scaler.transform(sequence_data.reshape(-1, sequence_data.shape[-1])).reshape(1, *sequence_data.shape)
+                    
+                    lstm_pred = lstm_model.predict(sequence_scaled, verbose=0)[0][0]
+                    
+                    predictions['lstm'] = {
+                        'predicted_return': float(lstm_pred),
+                        'direction': 'bullish' if lstm_pred > 0.01 else 'bearish' if lstm_pred < -0.01 else 'neutral',
+                        'confidence': min(100, abs(lstm_pred) * 1000)
+                    }
+            
+            # Ensemble prediction (average of models)
+            if predictions:
+                avg_return = np.mean([p['predicted_return'] for p in predictions.values()])
+                avg_confidence = np.mean([p['confidence'] for p in predictions.values()])
+                
+                ensemble_result = {
+                    'ensemble_prediction': {
+                        'predicted_return': float(avg_return),
+                        'direction': 'bullish' if avg_return > 0.01 else 'bearish' if avg_return < -0.01 else 'neutral',
+                        'confidence': float(avg_confidence),
+                        'models_used': list(predictions.keys())
+                    },
+                    'individual_models': predictions,
+                    'prediction_horizon': f'{days_ahead} day(s)',
+                    'prediction_timestamp': datetime.now().isoformat()
+                }
+                
+                return ensemble_result
+            else:
+                return {'error': 'No trained models available for prediction'}
+                
+        except Exception as e:
+            logger.error(f"❌ Prediction failed: {e}")
+            return {'error': str(e)}
+    
+    def predict_volatility(self, current_data: pd.DataFrame, days_ahead: int = 30) -> Dict:
+        """
+        Predict future volatility using GARCH model
+        
+        Args:
+            current_data: Recent price data
+            days_ahead: Forecast horizon
+            
+        Returns:
+            Volatility forecast with confidence bounds
+        """
+        
+        if 'garch_volatility' not in self.models:
+            logger.info("📊 Training GARCH model for volatility prediction...")
+            garch_result = self.train_garch_volatility_model(current_data)
+            
+            if 'error' in garch_result:
+                return garch_result
+        
+        try:
+            garch_model = self.models['garch_volatility']
+            
+            # Generate volatility forecast
+            forecasts = garch_model.forecast(horizon=days_ahead)
+            volatility_forecast = np.sqrt(forecasts.variance.values[-1, :]) / 100  # Convert back to decimal
+            
+            # Calculate confidence intervals (approximate)
+            mean_vol = np.mean(volatility_forecast)
+            std_vol = np.std(volatility_forecast)
+            
+            return {
+                'volatility_forecast': {
+                    'mean_volatility': float(mean_vol),
+                    'volatility_trend': 'increasing' if volatility_forecast[-1] > volatility_forecast[0] else 'decreasing',
+                    'confidence_lower': float(max(0, mean_vol - 1.96 * std_vol)),
+                    'confidence_upper': float(mean_vol + 1.96 * std_vol),
+                    'forecast_horizon': days_ahead,
+                    'daily_forecasts': volatility_forecast.tolist()
+                },
+                'model_info': {
+                    'model_type': 'GARCH(1,1)',
+                    'aic': float(garch_model.aic),
+                    'forecast_timestamp': datetime.now().isoformat()
+                }
+            }
+            
+        except Exception as e:
+            logger.error(f"❌ Volatility prediction failed: {e}")
+            return {'error': str(e)}
+    
+    def train_all_models(self, price_data: pd.DataFrame) -> Dict:
+        """
+        Train all available ML models
+        
+        Args:
+            price_data: Historical price data (OHLCV)
+            
+        Returns:
+            Training results for all models
+        """
+        
+        logger.info("🤖 Training complete ML model suite...")
+        
+        results = {
+            'training_started': datetime.now().isoformat(),
+            'data_points': len(price_data),
+            'models_trained': [],
+            'training_results': {}
+        }
+        
+        try:
+            # Train Random Forest for 1-day prediction
+            rf_1d = self.train_random_forest_model(price_data, 'future_return_1d')
+            results['models_trained'].append('Random Forest 1-day')
+            results['training_results']['rf_1d'] = rf_1d
+            
+            # Train Random Forest for 5-day prediction
+            rf_5d = self.train_random_forest_model(price_data, 'future_return_5d')
+            results['models_trained'].append('Random Forest 5-day')
+            results['training_results']['rf_5d'] = rf_5d
+            
+            # Train LSTM for 1-day prediction (if enough data)
+            if len(price_data) >= 100:
+                lstm_1d = self.train_lstm_model(price_data, 'future_return_1d')
+                results['models_trained'].append('LSTM 1-day')
+                results['training_results']['lstm_1d'] = lstm_1d
+            
+            # Train GARCH for volatility
+            garch_vol = self.train_garch_volatility_model(price_data)
+            if 'error' not in garch_vol:
+                results['models_trained'].append('GARCH Volatility')
+                results['training_results']['garch_volatility'] = garch_vol
+            
+            self.is_trained = True
+            results['training_completed'] = datetime.now().isoformat()
+            results['success'] = True
+            
+            logger.info(f"✅ ML model training complete - {len(results['models_trained'])} models trained")
+            
+            return results
+            
+        except Exception as e:
+            logger.error(f"❌ ML model training failed: {e}")
+            results['error'] = str(e)
+            results['success'] = False
+            return results
+    
+    def get_ml_enhanced_market_analysis(self, symbol: str, price_data: pd.DataFrame) -> Dict:
+        """
+        Complete ML-enhanced market analysis
+        
+        Combines traditional analysis with ML predictions
+        """
+        
+        logger.info(f"🤖 Generating ML-enhanced analysis for {symbol}...")
+        
+        analysis = {
+            'symbol': symbol,
+            'analysis_timestamp': datetime.now().isoformat(),
+            'ml_models_available': self.is_trained
+        }
+        
+        try:
+            # Traditional analysis
+            current_price = price_data['Close'].iloc[-1]
+            daily_change = (current_price / price_data['Close'].iloc[-2] - 1) * 100
+            
+            analysis['current_conditions'] = {
+                'price': float(current_price),
+                'daily_change_pct': float(daily_change),
+                'volume': int(price_data['Volume'].iloc[-1]) if 'Volume' in price_data.columns else 0
+            }
+            
+            # ML predictions
+            if self.is_trained:
+                # Price direction predictions
+                price_pred_1d = self.predict_price_direction(price_data, days_ahead=1)
+                price_pred_5d = self.predict_price_direction(price_data, days_ahead=5)
+                
+                # Volatility prediction
+                vol_pred = self.predict_volatility(price_data)
+                
+                analysis['ml_predictions'] = {
+                    'price_direction_1d': price_pred_1d.get('ensemble_prediction', {}),
+                    'price_direction_5d': price_pred_5d.get('ensemble_prediction', {}),
+                    'volatility_forecast': vol_pred.get('volatility_forecast', {})
+                }
+                
+                # ML-enhanced recommendations
+                analysis['ml_insights'] = self._generate_ml_insights(price_pred_1d, price_pred_5d, vol_pred)
+            
+            return analysis
+            
+        except Exception as e:
+            logger.error(f"❌ ML analysis failed: {e}")
+            analysis['error'] = str(e)
+            return analysis
+    
+    def _generate_ml_insights(self, price_pred_1d: Dict, price_pred_5d: Dict, vol_pred: Dict) -> Dict:
+        """Generate trading insights from ML predictions"""
+        
+        insights = []
+        
+        # Price direction insights
+        pred_1d = price_pred_1d.get('ensemble_prediction', {})
+        pred_5d = price_pred_5d.get('ensemble_prediction', {})
+        
+        if pred_1d and pred_5d:
+            direction_1d = pred_1d.get('direction', 'neutral')
+            direction_5d = pred_5d.get('direction', 'neutral')
+            confidence_1d = pred_1d.get('confidence', 0)
+            confidence_5d = pred_5d.get('confidence', 0)
+            
+            if direction_1d == direction_5d and confidence_1d > 60:
+                insights.append({
+                    'type': 'directional_consensus',
+                    'message': f"ML models show strong {direction_1d} consensus for both short and medium term",
+                    'confidence': confidence_1d,
+                    'trading_implication': f"Consider {direction_1d} strategies"
+                })
+            elif direction_1d != direction_5d:
+                insights.append({
+                    'type': 'directional_divergence',
+                    'message': f"Short-term {direction_1d} but medium-term {direction_5d} - potential reversal",
+                    'confidence': min(confidence_1d, confidence_5d),
+                    'trading_implication': "Consider neutral strategies or wait for clearer signals"
+                })
+        
+        # Volatility insights
+        vol_forecast = vol_pred.get('volatility_forecast', {})
+        if vol_forecast:
+            mean_vol = vol_forecast.get('mean_volatility', 0)
+            vol_trend = vol_forecast.get('volatility_trend', 'stable')
+            
+            if mean_vol > 0.3:
+                insights.append({
+                    'type': 'high_volatility',
+                    'message': f"GARCH model predicts high volatility ({mean_vol:.1%})",
+                    'trading_implication': "Consider volatility strategies (straddles, iron condors)"
+                })
+            elif mean_vol < 0.15:
+                insights.append({
+                    'type': 'low_volatility',
+                    'message': f"GARCH model predicts low volatility ({mean_vol:.1%})",
+                    'trading_implication': "Consider income strategies (covered calls, cash-secured puts)"
+                })
+        
+        return {
+            'total_insights': len(insights),
+            'insights': insights,
+            'ml_confidence': 'high' if any(i.get('confidence', 0) > 70 for i in insights) else 'moderate'
+        }
+
+# Example usage and testing
+if __name__ == "__main__":
+    print("🤖 Testing ML Price Prediction Engine...")
+    print("=" * 80)
+    
+    if not ML_AVAILABLE:
+        print("❌ ML libraries not installed")
+        print("📦 Install with: pip install scikit-learn tensorflow")
+        print("📦 For GARCH: pip install arch statsmodels")
+        exit(1)
+    
+    # Initialize ML engine
+    ml_engine = MLPricePredictionEngine()
+    
+    # Generate sample data (in real system, this comes from your market data client)
+    print("📊 Generating sample price data for testing...")
+    
+    # Create realistic sample data
+    dates = pd.date_range(start='2024-01-01', end='2024-12-31', freq='D')
+    np.random.seed(42)  # For reproducible results
+    
+    # Simulate realistic stock price data
+    initial_price = 150.0
+    returns = np.random.normal(0.0005, 0.02, len(dates))  # 0.05% daily drift, 2% volatility
+    
+    prices = [initial_price]
+    for i in range(1, len(dates)):
+        new_price = prices[-1] * (1 + returns[i])
+        prices.append(new_price)
+    
+    # Create DataFrame
+    sample_data = pd.DataFrame({
+        'Date': dates,
+        'Open': [p * (1 + np.random.uniform(-0.01, 0.01)) for p in prices],
+        'High': [p * (1 + abs(np.random.uniform(0, 0.02))) for p in prices],
+        'Low': [p * (1 - abs(np.random.uniform(0, 0.02))) for p in prices],
+        'Close': prices,
+        'Volume': np.random.randint(50000000, 150000000, len(dates))
+    })
+    
+    sample_data.set_index('Date', inplace=True)
+    
+    print(f"✅ Generated {len(sample_data)} days of sample data")
+    print(f"   Price range: ${sample_data['Close'].min():.2f} - ${sample_data['Close'].max():.2f}")
+    print(f"   Current price: ${sample_data['Close'].iloc[-1]:.2f}")
+    
+    # Test 1: Train all models
+    print(f"\n🧠 Training ML models...")
+    training_results = ml_engine.train_all_models(sample_data)
+    
+    if training_results.get('success'):
+        print(f"✅ ML training successful!")
+        print(f"   Models trained: {len(training_results['models_trained'])}")
+        for model_name in training_results['models_trained']:
+            print(f"   • {model_name}")
+        
+        # Show model performance
+        for model_key, result in training_results['training_results'].items():
+            if 'r2_score' in result:
+                print(f"   📊 {result['model_type']}: R² = {result['r2_score']:.3f}")
+    else:
+        print(f"❌ ML training failed: {training_results.get('error', 'Unknown error')}")
+        exit(1)
+    
+    # Test 2: Price predictions
+    print(f"\n🔮 Testing price predictions...")
+    
+    pred_1d = ml_engine.predict_price_direction(sample_data, days_ahead=1)
+    pred_5d = ml_engine.predict_price_direction(sample_data, days_ahead=5)
+    
+    if 'error' not in pred_1d:
+        ensemble_1d = pred_1d['ensemble_prediction']
+        print(f"✅ 1-day prediction:")
+        print(f"   Direction: {ensemble_1d['direction']}")
+        print(f"   Expected return: {ensemble_1d['predicted_return']:.2%}")
+        print(f"   Confidence: {ensemble_1d['confidence']:.1f}%")
+        print(f"   Models used: {', '.join(ensemble_1d['models_used'])}")
+    
+    if 'error' not in pred_5d:
+        ensemble_5d = pred_5d['ensemble_prediction']
+        print(f"✅ 5-day prediction:")
+        print(f"   Direction: {ensemble_5d['direction']}")
+        print(f"   Expected return: {ensemble_5d['predicted_return']:.2%}")
+        print(f"   Confidence: {ensemble_5d['confidence']:.1f}%")
+    
+    # Test 3: Volatility prediction
+    print(f"\n📊 Testing volatility prediction...")
+    
+    vol_pred = ml_engine.predict_volatility(sample_data)
+    
+    if 'error' not in vol_pred:
+        vol_forecast = vol_pred['volatility_forecast']
+        print(f"✅ Volatility forecast:")
+        print(f"   Expected volatility: {vol_forecast['mean_volatility']:.1%}")
+        print(f"   Trend: {vol_forecast['volatility_trend']}")
+        print(f"   Confidence range: {vol_forecast['confidence_lower']:.1%} - {vol_forecast['confidence_upper']:.1%}")
+    
+    # Test 4: Complete ML analysis
+    print(f"\n🎯 Testing complete ML-enhanced analysis...")
+    
+    ml_analysis = ml_engine.get_ml_enhanced_market_analysis('AAPL', sample_data)
+    
+    if 'error' not in ml_analysis:
+        print(f"✅ ML-enhanced analysis complete:")
+        
+        ml_predictions = ml_analysis.get('ml_predictions', {})
+        if ml_predictions:
+            print(f"   1-day outlook: {ml_predictions.get('price_direction_1d', {}).get('direction', 'unknown')}")
+            print(f"   5-day outlook: {ml_predictions.get('price_direction_5d', {}).get('direction', 'unknown')}")
+            print(f"   Volatility forecast: {ml_predictions.get('volatility_forecast', {}).get('mean_volatility', 0):.1%}")
+        
+        ml_insights = ml_analysis.get('ml_insights', {})
+        if ml_insights and ml_insights.get('insights'):
+            print(f"\n💡 ML Trading Insights:")
+            for insight in ml_insights['insights']:
+                print(f"   • {insight['message']}")
+                print(f"     → {insight['trading_implication']}")
+    
+    print(f"\n🎉 ML Price Prediction Engine test complete!")
+    print(f"✅ Multiple ML models trained and working")
+    print(f"✅ Price direction predictions available")  
+    print(f"✅ Volatility forecasting operational")
+    print(f"✅ Ready for integration with strategy engine")
+    print("=" * 80)

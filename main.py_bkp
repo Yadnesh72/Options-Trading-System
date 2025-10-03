@@ -1,0 +1,389 @@
+# main.py - Fixed to avoid circular imports
+from fastapi import FastAPI, HTTPException, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Text, Boolean, ForeignKey, JSON, text
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import declarative_base, relationship, sessionmaker, Session
+from pydantic import BaseModel
+from datetime import datetime, timedelta
+import jwt
+import hashlib
+import uuid
+
+# Database setup (directly in main.py to avoid circular imports)
+DATABASE_URL = "postgresql://options_trader:password123@localhost:5433/options_trading_db"
+
+engine = create_engine(DATABASE_URL)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+# Define models directly to avoid imports
+class User(Base):
+    __tablename__ = "users"
+    
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    username = Column(String(50), unique=True, nullable=False)
+    email = Column(String(100), unique=True, nullable=False)
+    hashed_password = Column(String(255), nullable=False)
+    is_active = Column(Boolean, default=True)
+    risk_tolerance = Column(String(20), default="medium")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class Portfolio(Base):
+    __tablename__ = "portfolios"
+    
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    name = Column(String(100), nullable=False)
+    total_value = Column(Float, default=0.0)
+    cash_balance = Column(Float, default=0.0)
+    daily_pnl = Column(Float, default=0.0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class Strategy(Base):
+    __tablename__ = "strategies"
+    
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    name = Column(String(100), nullable=False)
+    description = Column(Text)
+    strategy_type = Column(String(50), nullable=False)
+    underlying_symbol = Column(String(10), nullable=False)
+    parameters = Column(JSON)
+    expected_return = Column(Float)
+    max_loss = Column(Float)
+    target_profit = Column(Float)
+    generated_explanation = Column(Text)
+    status = Column(String(20), default="draft")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+# Utility functions
+def get_db():
+    """Get database session"""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+def hash_password(password: str) -> str:
+    """Simple password hashing"""
+    return hashlib.sha256((password + "options_trading_salt").encode()).hexdigest()
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """Verify password"""
+    return hash_password(plain_password) == hashed_password
+
+def create_access_token(data: dict):
+    """Create JWT token"""
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(hours=24)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, "secret-key-change-this", algorithm="HS256")
+
+def verify_token(token: str, db: Session):
+    """Verify JWT token"""
+    try:
+        payload = jwt.decode(token, "secret-key-change-this", algorithms=["HS256"])
+        username = payload.get("sub")
+        user = db.query(User).filter(User.username == username).first()
+        return user
+    except:
+        return None
+
+# Try to import your ML models (optional)
+ML_AVAILABLE = False
+try:
+    from ml_models.price_prediction import PricePredictionModel
+    from strategy_engine.strategy_generator import StrategyGenerator
+    ML_AVAILABLE = True
+    print("✅ ML models loaded successfully!")
+    
+    # Initialize ML models
+    try:
+        price_model = PricePredictionModel()
+        strategy_generator = StrategyGenerator()
+        print("✅ ML models initialized!")
+    except Exception as e:
+        print(f"⚠️ ML models loaded but couldn't initialize: {e}")
+        ML_AVAILABLE = False
+        
+except ImportError as e:
+    print(f"⚠️ ML models not available: {e}")
+    print("📝 API will work without ML features")
+
+# Create FastAPI app
+app = FastAPI(
+    title="Options Trading System API",
+    description="AI-powered options trading platform",
+    version="1.0.0"
+)
+
+# Enable CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Pydantic models
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class StrategyRequest(BaseModel):
+    symbol: str
+    outlook: str
+    max_loss: float = 1000
+    target_profit: float = 2000
+
+# API Routes
+@app.get("/")
+async def root():
+    return {
+        "message": "Options Trading System API",
+        "version": "1.0.0",
+        "ml_available": ML_AVAILABLE,
+        "status": "running ✅"
+    }
+
+@app.get("/health")
+async def health():
+    try:
+        # Test database connection
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        db_status = "connected"
+    except Exception as e:
+        db_status = f"error: {str(e)}"
+    
+    return {
+        "status": "healthy",
+        "database": db_status,
+        "ml_models": ML_AVAILABLE
+    }
+
+@app.post("/api/v1/auth/login")
+async def login(request: LoginRequest, db: Session = Depends(get_db)):
+    """Login endpoint"""
+    user = db.query(User).filter(User.username == request.username).first()
+    
+    if not user or not verify_password(request.password, user.hashed_password):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    
+    token = create_access_token(data={"sub": user.username})
+    
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": str(user.id),
+            "username": user.username,
+            "email": user.email,
+            "risk_tolerance": user.risk_tolerance
+        }
+    }
+
+@app.get("/api/v1/auth/me")
+async def get_current_user(authorization: str = None, db: Session = Depends(get_db)):
+    """Get current user info"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="No token provided")
+    
+    token = authorization.split("Bearer ")[1]
+    user = verify_token(token, db)
+    
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    
+    return {
+        "id": str(user.id),
+        "username": user.username,
+        "email": user.email,
+        "risk_tolerance": user.risk_tolerance
+    }
+
+@app.get("/api/v1/portfolio/summary")
+async def get_portfolio_summary(authorization: str = None, db: Session = Depends(get_db)):
+    """Get portfolio summary"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="No token provided")
+    
+    token = authorization.split("Bearer ")[1]
+    user = verify_token(token, db)
+    
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    
+    # Get portfolio
+    portfolio = db.query(Portfolio).filter(Portfolio.user_id == user.id).first()
+    
+    if not portfolio:
+        # Create default portfolio
+        portfolio = Portfolio(
+            user_id=user.id,
+            name="Main Portfolio",
+            total_value=50000.0,
+            cash_balance=25000.0,
+            daily_pnl=1200.0
+        )
+        db.add(portfolio)
+        db.commit()
+        db.refresh(portfolio)
+    
+    # Generate performance history
+    performance_history = []
+    for i in range(30):
+        date = (datetime.now() - timedelta(days=29-i)).strftime("%Y-%m-%d")
+        value = portfolio.total_value + (i * 150) + (portfolio.daily_pnl * (i/10))
+        performance_history.append({"date": date, "value": value})
+    
+    return {
+        "total_value": portfolio.total_value,
+        "cash_balance": portfolio.cash_balance,
+        "daily_pnl": portfolio.daily_pnl,
+        "win_rate": 72.5,
+        "total_return": 0.18,
+        "performance_history": performance_history
+    }
+
+@app.get("/api/v1/strategies")
+async def get_strategies(authorization: str = None, db: Session = Depends(get_db)):
+    """Get user strategies"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="No token provided")
+    
+    token = authorization.split("Bearer ")[1]
+    user = verify_token(token, db)
+    
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    
+    strategies = db.query(Strategy).filter(Strategy.user_id == user.id).all()
+    
+    return [{
+        "id": str(s.id),
+        "name": s.name,
+        "description": s.description,
+        "strategy_type": s.strategy_type,
+        "underlying_symbol": s.underlying_symbol,
+        "status": s.status,
+        "expected_return": s.expected_return,
+        "max_loss": s.max_loss,
+        "target_profit": s.target_profit,
+        "generated_explanation": s.generated_explanation,
+        "created_at": s.created_at
+    } for s in strategies]
+
+@app.post("/api/v1/strategies/generate")
+async def generate_strategy(
+    request: StrategyRequest, 
+    authorization: str = None, 
+    db: Session = Depends(get_db)
+):
+    """Generate new strategy"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="No token provided")
+    
+    token = authorization.split("Bearer ")[1]
+    user = verify_token(token, db)
+    
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    
+    try:
+        print(f"🤖 Generating strategy for {request.symbol}")
+        
+        # Use ML models if available
+        if ML_AVAILABLE:
+            try:
+                # Get ML prediction
+                prediction = price_model.predict_5d(request.symbol)
+                print(f"📊 ML Prediction: {prediction}")
+                
+                # Generate strategy
+                ml_strategy = strategy_generator.generate_strategy(
+                    symbol=request.symbol,
+                    outlook=request.outlook,
+                    risk_tolerance="medium"
+                )
+                print(f"🎯 Generated strategy: {ml_strategy}")
+                
+                strategy_name = f"{request.symbol} ML-Enhanced {request.outlook.title()} Strategy"
+                explanation = f"AI Analysis: {prediction.get('direction', 'neutral')} trend predicted with {prediction.get('confidence', 50)}% confidence"
+                
+            except Exception as e:
+                print(f"⚠️ ML model error: {e}")
+                strategy_name = f"{request.symbol} {request.outlook.title()} Strategy"
+                explanation = f"Simple {request.outlook} strategy on {request.symbol}"
+        else:
+            strategy_name = f"{request.symbol} {request.outlook.title()} Strategy"
+            explanation = f"Rule-based {request.outlook} strategy on {request.symbol}"
+        
+        # Save to database
+        strategy = Strategy(
+            user_id=user.id,
+            name=strategy_name,
+            description=f"Generated {request.outlook} strategy for {request.symbol}",
+            strategy_type="ml_enhanced" if ML_AVAILABLE else "rule_based",
+            underlying_symbol=request.symbol,
+            parameters={
+                "outlook": request.outlook,
+                "symbol": request.symbol
+            },
+            expected_return=0.15,
+            max_loss=request.max_loss,
+            target_profit=request.target_profit,
+            generated_explanation=explanation,
+            status="draft"
+        )
+        
+        db.add(strategy)
+        db.commit()
+        db.refresh(strategy)
+        
+        print(f"✅ Strategy saved to database: {strategy.id}")
+        
+        return {
+            "id": str(strategy.id),
+            "name": strategy.name,
+            "description": strategy.description,
+            "strategy_type": strategy.strategy_type,
+            "underlying_symbol": strategy.underlying_symbol,
+            "status": strategy.status,
+            "expected_return": strategy.expected_return,
+            "max_loss": strategy.max_loss,
+            "target_profit": strategy.target_profit,
+            "generated_explanation": strategy.generated_explanation,
+            "created_at": strategy.created_at
+        }
+        
+    except Exception as e:
+        print(f"❌ Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/v1/market/summary")
+async def get_market_summary():
+    """Get market data"""
+    return {
+        "indices": [
+            {"symbol": "SPY", "price": 435.20, "change": 1.2},
+            {"symbol": "QQQ", "price": 368.50, "change": -0.8},
+            {"symbol": "AAPL", "price": 175.20, "change": 2.1},
+            {"symbol": "TSLA", "price": 248.50, "change": -1.5}
+        ]
+    }
+
+@app.on_event("startup")
+async def startup():
+    """Startup event"""
+    print("🚀 Starting Options Trading System API...")
+    print(f"✅ Database connected: {DATABASE_URL}")
+    print(f"✅ ML models available: {ML_AVAILABLE}")
+    print("✅ API is ready!")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
